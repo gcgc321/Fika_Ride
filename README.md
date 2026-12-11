@@ -63,4 +63,5 @@ All of the code is in [`walkie/project.yaml`](walkie/project.yaml).
 
 - [gAgAn-Adhikari](https://github.com/gAgAn-Adhikari)
 - [candiceweijia](https://github.com/candiceweijia)
+- [roxdotcom](https://github.com/roxdotcom)
 - [gcgc321](https://github.com/gcgc321)
