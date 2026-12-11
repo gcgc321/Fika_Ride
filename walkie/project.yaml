@@ -1,0 +1,328 @@
+name: walkie
+board: 14port
+# Same firmware on both boards. Hold the button to talk; the other board plays it.
+modules:
+  - {id: microphone, instance: microphone, ports: [1, 2]}
+  - {id: button,     instance: button,     port: 3}
+  - {id: neopixel,   instance: txLight,    port: 4}
+  - {id: rotary_encoder, instance: knob,   ports: [5, 6]}   # menu: turn to move, press to select
+  - {id: button,     instance: jingleBtn,  port: 7}         # plays the chosen song on the other board; press again to stop
+  - {id: neopixel,   instance: rxLight,    port: 9}
+  - {id: speaker,    instance: speaker,    ports: [10, 11]}
+  - {id: st7735_tft, instance: screen,     ports: [13, 14]} # status screen + menu
+code:
+  globals: |
+    #include <WiFi.h>
+    #include <esp_now.h>
+    #include <esp_wifi.h>
+    #include <freertos/stream_buffer.h>
+
+    // Mic 16 kHz -> 8 kHz 16-bit over ESP-NOW broadcast (~16 KB/s), played back at 16 kHz.
+    static const uint8_t BCAST[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    static const int16_t PKT_MAGIC = 0x57A7;     // audio packet: magic + up to 120 samples
+    static const int16_t PING_MAGIC = 0x5049;    // 2-byte ping, every 500 ms, so there is always a signal to measure
+    static const int16_t SONG_MAGIC = 0x4A42;    // 6-byte command: magic + press number + song index (toggles the song)
+    static const int PKT_SAMPLES = 120;          // 2 B header + 240 B audio, under the 250 B ESP-NOW limit
+    static const int MIC_GAIN = 16;              // MEMS mic is quiet at speaking distance: raise if too soft, lower if distorted
+    static const int PREBUFFER = 800;            // samples (100 ms at 8 kHz) buffered before playback starts
+
+    // shortcut: tiers and distance use typical values, not measured on these boards; calibrate if they read wrong.
+    static const int RSSI_GOOD = -67;            // dBm at or above: green
+    static const int RSSI_MEDIUM = -80;          // dBm at or above: yellow, below: red
+    static const float RSSI_AT_1M = -45.0f;      // signal at 1 m
+    static const float PATH_LOSS_N = 2.5f;       // 2 = open air, 3+ = through walls
+
+    struct Song { const char* name; const char* rtttl; };  // names: 12 characters at most (menu width)
+    static const Song SONGS[] = {
+      {"Jingle Bells", "jingle:d=8,o=5,b=160:e,e,4e,e,e,4e,e,g,c.,16d,2e,f,f,f.,16f,f,e,e,16e,16e,e,d,d,e,4d,4g,"
+                       "e,e,4e,e,e,4e,e,g,c.,16d,2e,f,f,f.,16f,f,e,e,16e,16e,g,g,f,d,2c"},
+      {"Merry Xmas",   "merry:d=4,o=5,b=200:d,g,8g,8a,8g,8f#,e,e,e,a,8a,8b,8a,8g,f#,d,d,b,8b,8c6,8b,8a,g,e,8d,8d,e,a,f#,2g"},
+      {"Silent Night", "silent:d=8,o=4,b=80:4g.,a,4g,2e.,4g.,a,4g,2e.,2d5,4d5,2b.,2c5,4c5,2g.,2a,4a,4c5.,b,4a,4g.,a,4g,2e.,"
+                       "2a,4a,4c5.,b,4a,4g.,a,4g,2e.,2d5,4d5,4f5.,d5,4b,2c5.,2e5.,4c5.,g,4e,4g.,f,4d,1c."},
+    };
+    static const int SONG_COUNT = sizeof(SONGS) / sizeof(SONGS[0]);
+
+    // Length of an RTTTL melody in ms, read the same way the speaker plays it.
+    static uint32_t rtttlMs(const char* p) {
+      int d = 4, b = 63;
+      p = strchr(p, ':');
+      if (!p) return 0;
+      for (p++; *p && *p != ':'; p++) {        // header: d=..,o=..,b=..
+        if ((*p == 'd' || *p == 'b') && p[1] == '=') { if (*p == 'd') d = atoi(p + 2); else b = atoi(p + 2); }
+      }
+      if (!*p || d <= 0 || b <= 0) return 0;
+      float whole = 240000.0f / b, total = 0;
+      for (p++; *p; ) {
+        while (*p == ',' || *p == ' ') p++;
+        if (!*p) break;
+        int dur = 0;
+        while (*p >= '0' && *p <= '9') dur = dur * 10 + (*p++ - '0');
+        float ms = whole / (dur ? dur : d);
+        bool dotted = false;
+        for (; *p && *p != ','; p++) if (*p == '.') dotted = true;
+        total += dotted ? ms * 1.5f : ms;
+      }
+      return (uint32_t)total;
+    }
+
+    // A list screen: title, up to 4 rows, the cursor row highlighted, `marked` row starred.
+    static void drawList(ST7735_TFT& s, const char* title, const char* const* items, int n, int cursor, int marked) {
+      s.clear();
+      s.displayText(title, 4, 1, 1, ST7735_TFT::COLOR_CYAN);
+      for (int i = 0; i < n; i++) {
+        int y = 12 + i * 17;
+        bool sel = i == cursor;
+        if (sel) s.fillRect(0, y - 1, 160, 17, ST7735_TFT::COLOR_YELLOW);
+        s.displayText(items[i], 4, y, 2, sel ? ST7735_TFT::COLOR_BLACK : ST7735_TFT::COLOR_WHITE);
+        if (i == marked) s.displayText("*", 152, y + 4, 1, sel ? ST7735_TFT::COLOR_BLACK : ST7735_TFT::COLOR_GREEN);
+      }
+      s.display();
+    }
+
+    static volatile bool talking = false;        // button held: send the mic, ignore the radio
+    static volatile bool songToggle = false;     // the other board asked to start/stop a song
+    static volatile int songRequested = 0;
+    static volatile uint32_t lastRxMs = 0;       // last audio packet
+    static volatile uint32_t lastSeenMs = 0;     // last packet of any kind from the other board
+    static volatile float rssiAvg = 0;           // smoothed signal strength, dBm (0 = none yet)
+    static volatile int8_t frameRssi = 0;
+    static uint8_t frameSrc[6];
+    static StreamBufferHandle_t rxStream;
+
+    // WiFi task, runs just before onRecv for the same frame: ESP-NOW's receive callback
+    // in this core has no RSSI, so take it from the raw frame.
+    static void onSniff(void* buf, wifi_promiscuous_pkt_type_t type) {
+      if (type != WIFI_PKT_MGMT) return;
+      const wifi_promiscuous_pkt_t* p = (const wifi_promiscuous_pkt_t*)buf;
+      const uint8_t* f = p->payload;
+      // ESP-NOW = action frame (0xD0), vendor-specific category 127, Espressif OUI 18:FE:34
+      if (p->rx_ctrl.sig_len < 28 || f[0] != 0xD0 || f[24] != 127 || f[25] != 0x18 || f[26] != 0xFE || f[27] != 0x34) return;
+      memcpy(frameSrc, f + 10, 6);
+      frameRssi = p->rx_ctrl.rssi;
+    }
+
+    // Mic capture task (core 0), 512 samples at 16 kHz per call. Must not block.
+    static void onMic(const int16_t* s, int count, void*) {
+      static int16_t pkt[1 + PKT_SAMPLES];
+      static int n = 0;
+      static int32_t dc = 0;                     // DC offset estimate, x256
+      if (!talking) { n = 0; return; }
+      for (int i = 0; i + 1 < count; i += 2) {
+        int32_t x = ((int32_t)s[i] + s[i + 1]) / 2;   // average pairs: 16k -> 8k with a crude low-pass
+        dc += (x * 256 - dc) / 1024;
+        int32_t y = (x - dc / 256) * MIC_GAIN;
+        pkt[1 + n++] = (int16_t)constrain(y, -32767, 32767);
+        if (n == PKT_SAMPLES) {
+          pkt[0] = PKT_MAGIC;
+          esp_now_send(BCAST, (const uint8_t*)pkt, sizeof pkt);  // queue full: packet dropped, audio clicks
+          n = 0;
+        }
+      }
+    }
+
+    // WiFi task: measure the signal, take commands, queue audio for the playback task.
+    static void onRecv(const uint8_t* mac, const uint8_t* data, int len) {
+      int16_t magic;
+      if (len < 2 || (len & 1)) return;
+      memcpy(&magic, data, 2);
+      if (magic != PKT_MAGIC && magic != PING_MAGIC && magic != SONG_MAGIC) return;  // not ours
+      lastSeenMs = millis();
+      if (memcmp(mac, frameSrc, 6) == 0)
+        rssiAvg = rssiAvg == 0 ? frameRssi : rssiAvg * 0.9f + frameRssi * 0.1f;
+
+      if (magic == SONG_MAGIC && len == 6) {
+        static int16_t lastSeq = 0;
+        int16_t cmd[3];
+        memcpy(cmd, data, 6);
+        if (cmd[1] == lastSeq || cmd[2] < 0 || cmd[2] >= SONG_COUNT) return;  // each press is sent twice: act once
+        lastSeq = cmd[1];
+        songRequested = cmd[2];
+        songToggle = true;
+        return;
+      }
+      if (magic != PKT_MAGIC || talking || len < 4) return;
+      lastRxMs = millis();
+      if (xStreamBufferSpacesAvailable(rxStream) >= (size_t)(len - 2))
+        xStreamBufferSend(rxStream, data + 2, len - 2, 0);  // buffer full: drop the packet
+    }
+
+    // Own task: writeSamples blocks until the I2S DMA has room, which paces playback.
+    static void playTask(void* arg) {
+      Speaker* spk = (Speaker*)arg;
+      int16_t in[PKT_SAMPLES], out[PKT_SAMPLES * 2], prev = 0;
+      bool playing = false;
+      for (;;) {
+        if (!playing) {
+          if (xStreamBufferBytesAvailable(rxStream) < PREBUFFER * 2) { vTaskDelay(pdMS_TO_TICKS(5)); continue; }
+          playing = true;
+        }
+        int n = xStreamBufferReceive(rxStream, in, sizeof in, pdMS_TO_TICKS(60)) / 2;
+        if (n == 0) { playing = false; continue; }   // other side stopped: re-buffer next time
+        for (int i = 0; i < n; i++) {                // 8k -> 16k, linear interpolation
+          out[2 * i] = (prev + in[i]) / 2;
+          out[2 * i + 1] = in[i];
+          prev = in[i];
+        }
+        spk->writeSamples(out, 2 * n);
+      }
+    }
+  setup: |
+    WiFi.mode(WIFI_STA);                       // radio on, no network: ESP-NOW only
+    rxStream = xStreamBufferCreate(8000, 2);   // 500 ms of 8 kHz audio
+    bool ok = rxStream != nullptr && esp_now_init() == ESP_OK
+           && esp_now_register_recv_cb(onRecv) == ESP_OK;
+    esp_now_peer_info_t peer = {};
+    memcpy(peer.peer_addr, BCAST, 6);
+    ok = ok && esp_now_add_peer(&peer) == ESP_OK;
+    wifi_promiscuous_filter_t filt = {.filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT};
+    esp_wifi_set_promiscuous_filter(&filt);
+    esp_wifi_set_promiscuous_rx_cb(onSniff);
+    ok = ok && esp_wifi_set_promiscuous(true) == ESP_OK;
+    microphone.onAudio(onMic, nullptr);
+    knob.setAcceleration(false);               // one detent = one menu row / one volume step
+    knob.setRingPosition(speaker.getVolume() * 11);
+    xTaskCreatePinnedToCore(playTask, "walkie_play", 4096, &speaker, 2, nullptr, 1);
+    Serial.printf("{\"type\":\"event\",\"payload\":{\"event_type\":\"status\",\"key\":\"walkie_ready\",\"value\":%s}}\n", ok ? "true" : "false");
+  loop: |
+    static bool wasTalking = false, wasHearing = false;
+    static int songSel = 0;                    // the song our port-7 button sends
+
+    // Ping, so the other board can measure the signal even when nobody talks.
+    static uint32_t lastPing = 0;
+    if (millis() - lastPing >= 500) {
+      lastPing = millis();
+      int16_t ping = PING_MAGIC;
+      esp_now_send(BCAST, (const uint8_t*)&ping, 2);
+    }
+
+    // Song button: start the chosen song on the other board, or stop whatever it is playing.
+    if (jingleBtn.wasPressed()) {
+      static int16_t seq = (int16_t)(esp_random() | 1);  // random start: a reboot never repeats the last number
+      if (++seq == 0) seq = 1;
+      int16_t cmd[3] = {SONG_MAGIC, seq, (int16_t)songSel};
+      for (int i = 0; i < 2; i++) esp_now_send(BCAST, (const uint8_t*)cmd, 6);  // twice: broadcast has no ack
+      Serial.printf("{\"type\":\"event\",\"payload\":{\"event_type\":\"status\",\"key\":\"song_sent\",\"value\":%d}}\n", songSel);
+    }
+    static uint32_t songStart = 0, songLen = 0;
+    static int songNow = -1;                   // song playing here, -1 = none
+    if (songToggle) {
+      songToggle = false;
+      if (songNow >= 0) { speaker.stop(); songNow = -1; }
+      else {
+        songNow = songRequested;
+        songStart = millis();
+        songLen = rtttlMs(SONGS[songNow].rtttl) + 300;
+        speaker.playRTTTL(SONGS[songNow].rtttl);
+      }
+      Serial.printf("{\"type\":\"event\",\"payload\":{\"event_type\":\"status\",\"key\":\"song_playing\",\"value\":%d}}\n", songNow);
+    }
+    if (songNow >= 0 && millis() - songStart >= songLen) songNow = -1;  // ended by itself: next press starts again
+
+    // Push-to-talk and its lights.
+    bool t = button.isPressed();
+    talking = t;
+    bool h = !t && lastRxMs != 0 && millis() - lastRxMs < 200;
+    if (t != wasTalking) {
+      wasTalking = t;
+      txLight.setAll(t ? 255 : 0, 0, 0);  // red while you talk
+      txLight.show();
+      Serial.printf("{\"type\":\"event\",\"payload\":{\"event_type\":\"status\",\"key\":\"talking\",\"value\":%d}}\n", t);
+    }
+    if (h != wasHearing) {
+      wasHearing = h;
+      rxLight.setAll(0, h ? 255 : 0, 0);  // green while the other board talks
+      rxLight.show();
+      Serial.printf("{\"type\":\"event\",\"payload\":{\"event_type\":\"status\",\"key\":\"hearing\",\"value\":%d}}\n", h);
+    }
+
+    // Menu: turn the knob to move, press it to select.
+    // HOME (status) -> press -> MENU [Volume, Songs, Back] -> VOLUME (turn = 5% a click) / SONGS [3 songs, Back].
+    enum { HOME, MENU, VOLUME, SONGS_LIST };
+    static int mode = HOME, cursor = 0;
+    knob.update();
+    static int32_t lastPos = knob.getPosition();
+    int32_t pos = knob.getPosition();
+    int step = pos - lastPos;
+    lastPos = pos;
+    bool click = knob.wasPressed();
+    switch (mode) {
+      case HOME:
+        if (click) { mode = MENU; cursor = 0; }
+        break;
+      case MENU:
+        cursor = constrain(cursor + step, 0, 2);
+        if (click) {
+          if (cursor == 0) mode = VOLUME;
+          else if (cursor == 1) { mode = SONGS_LIST; cursor = songSel; }
+          else mode = HOME;
+        }
+        break;
+      case VOLUME:
+        if (step) {
+          float vol = constrain(speaker.getVolume() + step * 0.05f, 0.0f, 1.0f);
+          speaker.setVolume(vol);
+          knob.setRingPosition(vol * 11);      // ring dot shows the volume
+          Serial.printf("{\"type\":\"event\",\"payload\":{\"event_type\":\"status\",\"key\":\"volume\",\"value\":%d}}\n", (int)(vol * 100 + 0.5f));
+        }
+        if (click) { mode = MENU; cursor = 0; }
+        break;
+      case SONGS_LIST:
+        cursor = constrain(cursor + step, 0, SONG_COUNT);  // last row is Back
+        if (click) {
+          if (cursor < SONG_COUNT) songSel = cursor;
+          mode = MENU;
+          cursor = 1;
+        }
+        break;
+    }
+
+    // Screen: at once after a knob move or press, else 4 times a second.
+    static uint32_t lastDraw = 0;
+    if (step || click || millis() - lastDraw >= 250) {
+      lastDraw = millis();
+      char line[40];
+      int volPct = (int)(speaker.getVolume() * 100 + 0.5f);
+      if (mode == MENU) {
+        static const char* const items[] = {"Volume", "Songs", "Back"};
+        drawList(screen, "MENU", items, 3, cursor, -1);
+      } else if (mode == SONGS_LIST) {
+        const char* items[SONG_COUNT + 1];
+        for (int i = 0; i < SONG_COUNT; i++) items[i] = SONGS[i].name;
+        items[SONG_COUNT] = "Back";
+        drawList(screen, "SONGS (* = sent by btn 7)", items, SONG_COUNT + 1, cursor, songSel);
+      } else if (mode == VOLUME) {
+        screen.clear();
+        screen.displayText("VOLUME", 4, 1, 1, ST7735_TFT::COLOR_CYAN);
+        snprintf(line, sizeof line, "%d%%", volPct);
+        screen.displayText(line, 4, 16, 3, ST7735_TFT::COLOR_WHITE);
+        screen.drawRect(4, 46, 152, 14, ST7735_TFT::COLOR_WHITE);
+        screen.fillRect(6, 48, 148 * volPct / 100, 10, ST7735_TFT::COLOR_GREEN);
+        screen.displayText("turn: change  press: back", 4, 68, 1, ST7735_TFT::COLOR_YELLOW);
+        screen.display();
+      } else {                                 // HOME: link tier, dBm + rough distance, volume + song, status
+        bool linked = lastSeenMs != 0 && millis() - lastSeenMs < 3000;
+        float r = rssiAvg;
+        uint16_t col = ST7735_TFT::COLOR_RED;
+        const char* tier = "NO LINK";
+        if (linked && r >= RSSI_GOOD)        { col = ST7735_TFT::COLOR_GREEN;  tier = "GOOD"; }
+        else if (linked && r >= RSSI_MEDIUM) { col = ST7735_TFT::COLOR_YELLOW; tier = "MEDIUM"; }
+        else if (linked)                     { tier = "BAD"; }
+        if (linked) snprintf(line, sizeof line, "%d dBm   ~%.1f m", (int)r, powf(10.0f, (RSSI_AT_1M - r) / (10.0f * PATH_LOSS_N)));
+        else        snprintf(line, sizeof line, "other board not heard");
+        screen.clear();
+        screen.fillRect(0, 0, 160, 46, col);
+        screen.displayText(tier, 6, 5, 3, ST7735_TFT::COLOR_BLACK);
+        screen.displayText(line, 6, 34, 1, ST7735_TFT::COLOR_BLACK);
+        snprintf(line, sizeof line, "Vol %d%%  %s", volPct, SONGS[songSel].name);
+        screen.displayText(line, 4, 54, 1, ST7735_TFT::COLOR_WHITE);
+        if (t)                screen.displayText("TALKING", 4, 67, 1, ST7735_TFT::COLOR_RED);
+        else if (h)           screen.displayText("HEARING", 4, 67, 1, ST7735_TFT::COLOR_GREEN);
+        else if (songNow >= 0) {
+          snprintf(line, sizeof line, "PLAYING %s", SONGS[songNow].name);
+          screen.displayText(line, 4, 67, 1, ST7735_TFT::COLOR_CYAN);
+        }
+        else                  screen.displayText("press knob for menu", 4, 67, 1, 0x7BEF);  // grey
+        screen.display();
+        if (linked) Serial.printf("{\"type\":\"event\",\"payload\":{\"event_type\":\"sensor\",\"key\":\"rssi\",\"value\":%d}}\n", (int)r);
+      }
+    }
